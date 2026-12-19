@@ -109,14 +109,41 @@ set_ssh_key() {
 }
 
 dns_update() {
-  local op="${1:-+}"
+  local op="${1:-+}" ip6="${2:-yes}"
   if [[ -n ${SPARK_CONFIG["registry_method"]+set} ]]; then
     local method="${SPARK_CONFIG["registry_method"]}"
     if [[ ${method} == "dns" ]]; then
       local registry="${SPARK_CONFIG["registry"]+@}${SPARK_CONFIG["registry"]-}"
       /usr/libexec/dmi-spark/plotka-register "${op}" ${registry} || return 1
+      # AAAA: plotka may listen on IPv4 only, so the IPv6 address is sent
+      # explicitly; a deregistration (-name) removes both families
+      if [[ ${op} == "+" ]] && [[ ${ip6} == "yes" ]]; then
+        dns_update6 || true
+      fi
     fi
   fi
+}
+
+# First global, non-temporary IPv6 address (deprecated ones included)
+global_ip6() {
+  ip -6 -o addr show scope global -temporary 2>/dev/null \
+    | awk '{ sub("/.*", "", $4); print $4; exit }' | grep .
+}
+
+dns_update6() {
+  local ip6 registry="${SPARK_CONFIG["registry"]+@}${SPARK_CONFIG["registry"]-}"
+  ip6="$(global_ip6)" || return 0
+  /usr/libexec/dmi-spark/plotka-register "+[${ip6}].$(hostname)" ${registry}
+}
+
+# At boot the address from RA may come after network-online: wait up to 5s
+dns_wait_ip6() {
+  local count=0
+  until global_ip6 &>/dev/null; do
+    [[ ${count} -lt 10 ]] || return 1
+    ((count++)) || true
+    sleep 0.5
+  done
 }
 
 
@@ -141,11 +168,16 @@ dns_register() {
   if [[ -n ${SPARK_CONFIG["registry_method"]+set} ]]; then
     printf -- 'dmi-spark: registering with DNS registry\n'
     local count=0
-    until dns_update; do
+    # IPv6 is registered below, once the address is there
+    until dns_update + no; do
       [[ ${count} -lt 120 ]] || break
       ((count++)) || true
       sleep 0.5
     done
+    if dns_wait_ip6; then
+      printf -- 'dmi-spark: registering IPv6 address with DNS registry\n'
+      dns_update6 || true
+    fi
     if [[ -n ${SPARK_CONFIG["registry_refresh"]+set} ]]; then
       local time
       time="${SPARK_CONFIG["registry_refresh"]}"
